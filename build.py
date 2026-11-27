@@ -152,8 +152,8 @@ def manifest_tree():
     return El('manifest', [
         dict(ns=None, name='package', type='str',
              value=PKG, raw=PKG),
-        attr_int('versionCode', 3),
-        attr('versionName', '1.2', kind='str'),
+        attr_int('versionCode', 4),
+        attr('versionName', '1.3', kind='str'),
     ], [
         El('uses-permission', [attr('name', 'android.permission.RECORD_AUDIO')]),
         El('uses-sdk', [attr_int('minSdkVersion', 24),

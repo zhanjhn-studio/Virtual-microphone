@@ -88,6 +88,8 @@ public class MainActivity extends Activity {
     private int sampleRate = 48000;
     private int chunkFrames;
     private volatile boolean denoise = true;
+    private volatile boolean afc = true;
+    private TextView afcView;
     private VoiceDsp dsp;
 
     private LinearLayout soundsBox;
@@ -299,6 +301,28 @@ public class MainActivity extends Activity {
         dlp.topMargin = dp(6);
         denoiseBox.setLayoutParams(dlp);
         c1.addView(denoiseBox);
+
+        CheckBox afcBox = new CheckBox(this);
+        afcBox.setText("去啸叫（自适应陷波）");
+        afcBox.setTextColor(COL_TEXT);
+        afcBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        afcBox.setChecked(true);
+        afcBox.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                afc = isChecked;
+                if (afcView != null) {
+                    afcView.setText(isChecked ? "啸叫抑制：待机" : "啸叫抑制：已关闭");
+                }
+            }
+        });
+        LinearLayout.LayoutParams alpp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        afcBox.setLayoutParams(alpp);
+        c1.addView(afcBox);
+
+        afcView = label("啸叫抑制：待机", 11, COL_DIM);
+        c1.addView(afcView);
 
         statusView = label("", 12, COL_DIM);
         statusView.setLineSpacing(dp(2), 1f);
@@ -804,7 +828,7 @@ public class MainActivity extends Activity {
                 break;
             }
             if (dsp != null) {
-                dsp.process(in, out, denoise);
+                dsp.process(in, out, denoise, afc);
             }
             float g = gainVol;
             double sum = 0;
@@ -862,6 +886,12 @@ public class MainActivity extends Activity {
         private final double[] noiseP = new double[N / 2 + 1];
         private final double[] gainRaw = new double[N / 2 + 1];
         private final double[] gainSm = new double[N / 2 + 1];
+        private final double[] pw = new double[N / 2 + 1];
+        private final double[] score = new double[N / 2 + 1];
+        private final boolean[] notched = new boolean[N / 2 + 1];
+        private final double[] atten = new double[N / 2 + 1];
+        private double guardGain = 1.0;
+        volatile int howlCount;
         private double noiseRms = 1e-4;
 
         private final double b0, b1, b2, a1, a2;
@@ -873,6 +903,7 @@ public class MainActivity extends Activity {
             }
             for (int i = 0; i <= N / 2; i++) {
                 gainSm[i] = 1.0;
+                atten[i] = 1.0;
             }
             double w0 = 2.0 * Math.PI * 90.0 / sr;
             double cw = Math.cos(w0);
@@ -886,7 +917,7 @@ public class MainActivity extends Activity {
             a2 = (1.0 - alpha) / a0;
         }
 
-        void process(short[] in, short[] out, boolean denoise) {
+        void process(short[] in, short[] out, boolean denoise, boolean afc) {
             for (int i = 0; i < HOP; i++) {
                 double x = in[i] / 32768.0;
                 double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
@@ -903,15 +934,19 @@ public class MainActivity extends Activity {
             }
             fft(re, im, false);
 
+            double sum = 0.0;
+            for (int i = 0; i < N; i++) {
+                sum += tail[i] * tail[i];
+            }
+            double frameRms = Math.sqrt(sum / N);
+            for (int k = 0; k <= N / 2; k++) {
+                pw[k] = re[k] * re[k] + im[k] * im[k];
+            }
+
             if (denoise) {
-                double sum = 0.0;
-                for (int i = 0; i < N; i++) {
-                    sum += tail[i] * tail[i];
-                }
-                double frameRms = Math.sqrt(sum / N);
                 boolean noiseFrame = frameRms < noiseRms * 1.8;
                 for (int k = 0; k <= N / 2; k++) {
-                    double p = re[k] * re[k] + im[k] * im[k];
+                    double p = pw[k];
                     if (noiseFrame) {
                         noiseP[k] = 0.95 * noiseP[k] + 0.05 * p;
                     } else {
@@ -935,15 +970,32 @@ public class MainActivity extends Activity {
                 }
                 gainSm[0] = gainSm[1];
                 gainSm[N / 2] = gainSm[N / 2 - 1];
+            }
+
+            if (afc) {
+                updateAfc();
                 for (int k = 0; k <= N / 2; k++) {
-                    double g = gainSm[k];
-                    re[k] *= g;
-                    im[k] *= g;
-                    if (k > 0 && k < N / 2) {
-                        re[N - k] *= g;
-                        im[N - k] *= g;
-                    }
+                    atten[k] = atten[k] * 0.85 + (notched[k] ? 0.05 : 1.0) * 0.15;
                 }
+            }
+
+            for (int k = 0; k <= N / 2; k++) {
+                double g = denoise ? gainSm[k] : 1.0;
+                if (afc) {
+                    g *= atten[k];
+                }
+                re[k] *= g;
+                im[k] *= g;
+                if (k > 0 && k < N / 2) {
+                    re[N - k] *= g;
+                    im[N - k] *= g;
+                }
+            }
+
+            if (frameRms > 0.75) {
+                guardGain = Math.max(0.15, guardGain * 0.9);
+            } else {
+                guardGain = Math.min(1.0, guardGain * 1.001 + 0.0005);
             }
 
             fft(re, im, true);
@@ -951,7 +1003,7 @@ public class MainActivity extends Activity {
                 ola[i] += re[i] * win[i] * (2.0 / 3.0);
             }
             for (int i = 0; i < HOP; i++) {
-                double v = ola[i];
+                double v = ola[i] * guardGain;
                 if (v > 1.0) {
                     v = 1.0;
                 } else if (v < -1.0) {
@@ -965,6 +1017,62 @@ public class MainActivity extends Activity {
             for (int i = N - HOP; i < N; i++) {
                 ola[i] = 0.0;
             }
+        }
+
+        /**
+         * 啸叫检测：找比邻域均值高 10 dB 以上的窄带峰，连续 4 帧以上才算啸叫，
+         * 命中后给该 bin 加深度衰减（约 -26 dB），消失后缓慢恢复。
+         */
+        private void updateAfc() {
+            int active = 0;
+            for (int k = 3; k < N / 2 - 1; k++) {
+                double local = 0.0;
+                int cnt = 0;
+                for (int d = 6; d <= 15; d++) {
+                    int a = k - d;
+                    int b = k + d;
+                    if (a >= 0) {
+                        local += pw[a];
+                        cnt++;
+                    }
+                    if (b <= N / 2) {
+                        local += pw[b];
+                        cnt++;
+                    }
+                }
+                if (cnt == 0) {
+                    continue;
+                }
+                local /= cnt;
+                boolean peak = pw[k] > local * 10.0 && pw[k] > 2e-7;
+                if (peak) {
+                    score[k] = Math.min(16.0, score[k] + 1.0);
+                } else {
+                    score[k] *= 0.90;
+                }
+                if (score[k] > 4.0) {
+                    notched[k] = true;
+                } else if (score[k] < 0.8) {
+                    notched[k] = false;
+                }
+            }
+            for (int k = 0; k <= N / 2; k++) {
+                if (notched[k]) {
+                    active++;
+                }
+            }
+            if (active > 8) {
+                for (int k = 0; k <= N / 2; k++) {
+                    notched[k] = false;
+                    score[k] = 0.0;
+                }
+                active = 0;
+            }
+            howlCount = active;
+        }
+
+        int howlCount() {
+            return howlCount;
         }
 
         private static void fft(double[] re, double[] im, boolean inverse) {
@@ -1028,6 +1136,15 @@ public class MainActivity extends Activity {
                 db = -60;
             }
             levelView.setText(String.format(Locale.US, "%.0f dB", db));
+            if (afcView != null) {
+                if (!afc) {
+                    afcView.setText("啸叫抑制：已关闭");
+                } else if (dsp != null && dsp.howlCount() > 0) {
+                    afcView.setText("啸叫抑制：已压制 " + dsp.howlCount() + " 处");
+                } else {
+                    afcView.setText("啸叫抑制：待机");
+                }
+            }
             ui.postDelayed(this, 60);
         }
     };
