@@ -2,7 +2,10 @@ package com.dsh.voiceamp;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
@@ -13,15 +16,19 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
+import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
+import android.provider.OpenableColumns;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -35,11 +42,19 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
 
     private static final int REQ_MIC = 101;
+    private static final int REQ_PICK = 102;
 
     private static final int COL_BG = 0xFF0F1115;
     private static final int COL_CARD = 0xFF151A23;
@@ -75,10 +90,18 @@ public class MainActivity extends Activity {
     private volatile boolean denoise = true;
     private VoiceDsp dsp;
 
+    private LinearLayout soundsBox;
+    private final List<MediaPlayer> players = new ArrayList<MediaPlayer>();
+    private File soundsDir;
+
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         am = (AudioManager) getSystemService(AUDIO_SERVICE);
+        soundsDir = new File(getFilesDir(), "sounds");
+        if (!soundsDir.exists()) {
+            soundsDir.mkdirs();
+        }
         buildUi();
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             setStatus("正在申请麦克风权限…");
@@ -285,6 +308,69 @@ public class MainActivity extends Activity {
         statusView.setLayoutParams(stlp);
         c1.addView(statusView);
 
+        LinearLayout c2 = card();
+        root.addView(c2);
+
+        TextView soundTitle = label("🎛 音效板", 16, COL_TEXT);
+        soundTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        c2.addView(soundTitle);
+
+        LinearLayout sbtns = new LinearLayout(this);
+        sbtns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp.topMargin = dp(10);
+        sbtns.setLayoutParams(sblp);
+
+        Button importBtn = new Button(this);
+        importBtn.setText("＋ 导入音频");
+        importBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        importBtn.setTextColor(0xFFFFFFFF);
+        importBtn.setBackground(round(COL_BLUE, 12));
+        importBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openSoundPicker();
+            }
+        });
+        sbtns.addView(importBtn);
+
+        Button stopBtn = new Button(this);
+        stopBtn.setText("■ 全部停止");
+        stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        stopBtn.setTextColor(0xFFFFFFFF);
+        stopBtn.setBackground(round(0xFF243041, 12));
+        LinearLayout.LayoutParams sblp2 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp2.leftMargin = dp(8);
+        stopBtn.setLayoutParams(sblp2);
+        stopBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopAllSounds();
+                setStatus("已停止全部音效");
+            }
+        });
+        sbtns.addView(stopBtn);
+        c2.addView(sbtns);
+
+        soundsBox = new LinearLayout(this);
+        soundsBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams sblp3 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp3.topMargin = dp(8);
+        soundsBox.setLayoutParams(sblp3);
+        c2.addView(soundsBox);
+
+        TextView soundHint = label("支持 mp3 / wav / m4a / ogg 等，点播放可与麦克风同时出声", 11, COL_DIM);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(6);
+        soundHint.setLayoutParams(hintLp);
+        c2.addView(soundHint);
+
+        refreshSounds();
+
         TextView tips = label("使用提示\n• 降噪默认开启（谱减 + 高通），关掉可听原声\n• 外放时音量别开太大，避免啸叫；戴耳机效果最好\n• 保持本页在前台，系统会限制后台应用收音\n• 声音输出到当前声音设备（不插耳机＝外放）",
                 12, COL_DIM);
         tips.setLineSpacing(dp(3), 1f);
@@ -306,6 +392,243 @@ public class MainActivity extends Activity {
                 setStatus(s);
             }
         });
+    }
+
+    // ---------------- sound pad ----------------
+
+    private void openSoundPicker() {
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("audio/*");
+            i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(i, REQ_PICK);
+        } catch (Throwable e) {
+            setStatus("打不开文件选择器：" + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_PICK || res != RESULT_OK || data == null) {
+            return;
+        }
+        List<Uri> uris = new ArrayList<Uri>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                uris.add(clip.getItemAt(i).getUri());
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        int ok = 0;
+        for (Uri u : uris) {
+            if (importSound(u)) {
+                ok++;
+            }
+        }
+        refreshSounds();
+        setStatus(ok > 0 ? ("已导入 " + ok + " 个音频，点列表里的 ▶ 试听") : "没有导入任何音频");
+    }
+
+    private boolean importSound(Uri uri) {
+        try {
+            String name = queryDisplayName(uri);
+            if (name == null || name.length() == 0) {
+                name = "audio_" + System.currentTimeMillis();
+            }
+            File dst = new File(soundsDir, uniqueName(sanitize(name)));
+            InputStream in = getContentResolver().openInputStream(uri);
+            if (in == null) {
+                return false;
+            }
+            OutputStream out = new FileOutputStream(dst);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                out.close();
+            } catch (Throwable ignored) {
+            }
+            return dst.length() > 0;
+        } catch (Throwable e) {
+            setStatus("导入失败：" + e.getMessage());
+            return false;
+        }
+    }
+
+    private String queryDisplayName(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    return c.getString(idx);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) {
+                try {
+                    c.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private String sanitize(String name) {
+        String s = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        if (s.length() == 0) {
+            s = "audio";
+        }
+        return s;
+    }
+
+    private String uniqueName(String base) {
+        String name = base;
+        int dot = base.lastIndexOf('.');
+        String stem = dot > 0 ? base.substring(0, dot) : base;
+        String ext = dot > 0 ? base.substring(dot) : "";
+        int i = 1;
+        while (new File(soundsDir, name).exists()) {
+            name = stem + "_" + i + ext;
+            i++;
+        }
+        return name;
+    }
+
+    private void refreshSounds() {
+        if (soundsBox == null) {
+            return;
+        }
+        soundsBox.removeAllViews();
+        File[] files = soundsDir.listFiles();
+        if (files == null || files.length == 0) {
+            TextView empty = label("还没有音频，点「＋ 导入音频」添加", 12, COL_DIM);
+            empty.setPadding(0, dp(6), 0, dp(2));
+            soundsBox.addView(empty);
+            return;
+        }
+        Arrays.sort(files);
+        for (File f : files) {
+            addSoundRow(f);
+        }
+    }
+
+    private void addSoundRow(final File f) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(4), 0, dp(4));
+
+        TextView name = label(f.getName(), 14, COL_TEXT);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(name);
+
+        Button play = new Button(this);
+        play.setText("▶");
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        play.setTextColor(0xFFFFFFFF);
+        play.setBackground(round(COL_GREEN, 10));
+        play.setMinWidth(0);
+        play.setMinimumWidth(0);
+        play.setPadding(dp(14), 0, dp(14), 0);
+        play.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                playSound(f);
+            }
+        });
+        row.addView(play);
+
+        Button del = new Button(this);
+        del.setText("✕");
+        del.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        del.setTextColor(0xFFB0B8C6);
+        del.setBackground(round(0xFF1B2230, 10));
+        del.setMinWidth(0);
+        del.setMinimumWidth(0);
+        del.setPadding(dp(12), 0, dp(12), 0);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.leftMargin = dp(6);
+        del.setLayoutParams(dlp);
+        del.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (f.delete()) {
+                    refreshSounds();
+                    setStatus("已删除 " + f.getName());
+                }
+            }
+        });
+        row.addView(del);
+
+        soundsBox.addView(row);
+    }
+
+    private void playSound(File f) {
+        try {
+            MediaPlayer mp = new MediaPlayer();
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+            mp.setAudioAttributes(attrs);
+            mp.setDataSource(f.getAbsolutePath());
+            mp.prepare();
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer m) {
+                    releasePlayer(m);
+                }
+            });
+            mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override
+                public boolean onError(MediaPlayer m, int what, int extra) {
+                    releasePlayer(m);
+                    return true;
+                }
+            });
+            mp.start();
+            players.add(mp);
+            setStatus("播放：" + f.getName());
+        } catch (Throwable e) {
+            setStatus("播放失败：" + e.getMessage());
+        }
+    }
+
+    private void releasePlayer(MediaPlayer m) {
+        try {
+            m.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            m.release();
+        } catch (Throwable ignored) {
+        }
+        players.remove(m);
+    }
+
+    private void stopAllSounds() {
+        for (MediaPlayer m : new ArrayList<MediaPlayer>(players)) {
+            releasePlayer(m);
+        }
     }
 
     // ---------------- media volume ----------------
@@ -841,6 +1164,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopAllSounds();
         if (running) {
             stopLoop();
         } else {

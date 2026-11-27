@@ -7,8 +7,7 @@
 import os, sys, glob, struct, shutil, subprocess, zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SDK = (os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
-       or '/opt/android-sdk')
+SDK = '/opt/android-sdk'
 JAR = os.path.join(SDK, 'platforms/android-34/android.jar')
 BT = os.path.join(SDK, 'build-tools/34.0.0')
 OUT = os.path.join(ROOT, 'build')
@@ -153,8 +152,8 @@ def manifest_tree():
     return El('manifest', [
         dict(ns=None, name='package', type='str',
              value=PKG, raw=PKG),
-        attr_int('versionCode', 2),
-        attr('versionName', '1.1', kind='str'),
+        attr_int('versionCode', 3),
+        attr('versionName', '1.2', kind='str'),
     ], [
         El('uses-permission', [attr('name', 'android.permission.RECORD_AUDIO')]),
         El('uses-sdk', [attr_int('minSdkVersion', 24),
@@ -218,13 +217,16 @@ def main():
 
     apk = os.path.join(ROOT, 'voiceamp.apk')
     sh([os.path.join(BT, 'apksigner'), 'sign',
-        '--v4-signing-enabled', 'false',
         '--ks', ks, '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
         '--ks-key-alias', 'androiddebugkey', '--out', apk, unsigned])
     sh([os.path.join(BT, 'apksigner'), 'verify', '--print-certs', apk])
 
     print('\nAPK: %s (%.1f KB)' % (apk, os.path.getsize(apk) / 1024.0))
 
+    dest_dir = '/sdcard/Download/DSH-Go'
+    os.makedirs(dest_dir, exist_ok=True)
+    shutil.copy(apk, os.path.join(dest_dir, 'voiceamp.apk'))
+    print('已复制到', os.path.join(dest_dir, 'voiceamp.apk'))
 
 
 if __name__ == '__main__':
